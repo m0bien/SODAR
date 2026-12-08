@@ -77,6 +77,23 @@ cost: a target that really leaves stays on screen about 1 s longer, and people c
 
 Settings are in `TrackerConfig`.
 
+## Record and replay (`recording.py`)
+
+```powershell
+.venv\Scripts\python -m sodar live -v --record --note "walking in and out"    # saved in recordings\
+.venv\Scripts\python -m sodar replay recordings\NAME.wav                      # watch it again
+.venv\Scripts\python -m sodar replay recordings\NAME.wav --fast --set cfar_pfa=1e-8 --set coast_s=2
+.venv\Scripts\python -m sodar replay recordings\NAME.wav --fast --tracks out\tracks.csv
+```
+
+A recording is a 24-bit WAV with all mic channels plus a JSON file with the radar settings; keep the two together.
+It takes about 17 MB a minute. Replay steps through the file at a fixed rate, so the same file and settings always
+give the same result. `--set` changes detection and tracker settings. The waveform cannot change: it was already played.
+
+**Privacy.** Sound well below the chirps (under 6 kHz by default) is filtered out before saving, so speech should not
+be intelligible. `--keep-speech` turns this off, and chirps starting at a low frequency weaken it. `recordings/` and
+`*.wav` are kept out of Git.
+
 ## How it works
 
 ```
@@ -103,6 +120,7 @@ Code in `src/sodar/`:
 | `detection.py` | CFAR detection |
 | `audio.py` | synchronised play and record of one CPI (`capture`, `live --blocking`) |
 | `stream.py` | continuous duplex stream, ring buffer and sliding-window processing for live mode |
+| `recording.py` | recording sessions and replaying them |
 | `tracking.py` | links detections over time and confirms targets |
 | `plotting.py` | live plot |
 | `cli.py` | command line |
@@ -125,6 +143,7 @@ The tests use the simulator. They check:
 - the lost-signal warning threshold separates a mic that hears the speaker from one that does not
 - range zero is the earliest arrival even when a second path is louder
 - streaming with random chunk sizes, following drift, and relocking after an audio dropout
+- recording: samples and settings survive saving, low-frequency sound is removed, and replays repeat exactly
 - tracking: several echoes of one person make one target, which keeps its id when it turns round
 - tracking: steady targets confirm with one id; random false alarms and events shorter than 0.5 s never do
 - end to end (stream + tracker): a walking target is confirmed, while a 0.3 s moving reflector and a click

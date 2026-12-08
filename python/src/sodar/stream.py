@@ -133,9 +133,11 @@ class AudioStreamer:
     """
 
     def __init__(self, cfg: SodarConfig, processor: LiveProcessor, device=None, channel: int = 0,
-                 blocksize: int = 0, latency: str | float = "low", api: str = "wasapi"):
+                 blocksize: int = 0, latency: str | float = "low", api: str = "wasapi",
+                 recorder=None):
         self.cfg = cfg
         self.proc = processor
+        self.recorder = recorder        # recording.Recorder, or None
         self.device = device
         self.api = api
         self.description = ""
@@ -158,6 +160,8 @@ class AudioStreamer:
         if outdata.shape[1] > 1:
             outdata[:, 1:] = 0
         self.phase = (self.phase + frames) % P
+        if self.recorder is not None:
+            self.recorder.push(indata)
         self.proc.push(indata[:, self.channel])
 
     def __enter__(self) -> "AudioStreamer":

@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
+import csv
 import json
 import signal
 import time
 from dataclasses import asdict, fields
+from pathlib import Path
 
 import numpy as np
 
@@ -121,10 +124,21 @@ def _live_stream(args, cfg, view) -> None:
     tracker = Tracker(cpi_s=cfg.cpi_s)
     n, fps, t_last = 0, 0.0, time.perf_counter()
     weak_since, next_warning = None, 0.0
-    with AudioStreamer(cfg, proc, device=_device(args.device), api=args.api) as audio:
+    if args.record is None:
+        rec_ctx = contextlib.nullcontext()
+    else:
+        from .recording import Recorder, default_path
+        try:
+            rec_ctx = Recorder(args.record or default_path(), cfg, note=args.note, keep_speech=args.keep_speech)
+        except FileExistsError as e:
+            raise SystemExit(f"error: {e}")
+    with rec_ctx as rec, AudioStreamer(cfg, proc, device=_device(args.device), api=args.api, recorder=rec) as audio:
         print(f"audio: {audio.description}")
         if audio.warning:
             print(f"WARNING: {audio.warning}")
+        if rec is not None:
+            rec.meta["audio"] = audio.description
+            print(f"recording to {rec.path}")
         while args.frames == 0 or n < args.frames:
             frame = proc.latest()
             if frame is None:
@@ -146,6 +160,9 @@ def _live_stream(args, cfg, view) -> None:
                 next_warning = t + 30.0
             title = (f"{len(tracks)} target(s)   {fps:4.1f} fps   direct path {rd.direct_path_db:.0f} dB   "
                      f"dropouts {audio.dropouts}")
+            if rec is not None:
+                title += f"   REC {rec.seconds:.0f} s" if rec.error is None else "   RECORDING FAILED"
+                rec.meta["dropouts"] = audio.dropouts
             if lost:
                 title = f"NO DIRECT PATH: mic not hearing the speaker   ({rd.direct_path_db:.0f} dB)"
             view.update(rd, dets, title, tracks=None if args.no_tracking else tracks)
@@ -160,22 +177,35 @@ def _live_stream(args, cfg, view) -> None:
                 break
     print(f"{n} frames, about {fps:.1f} fps, {audio.dropouts} audio dropouts, {proc.relocks} range-zero relocks, "
           f"{tracker._next_id - 1} tracks started")
+    if rec is not None:
+        if rec.error is not None:
+            print(f"WARNING: recording stopped after {rec.seconds:.1f} s: {rec.error}")
+        elif rec.frames:
+            print(f"recorded {rec.seconds:.1f} s. Replay it with:\n  python -m sodar replay \"{rec.path}\"")
+
+
+@contextlib.contextmanager
+def _ctrl_c_stops(view):
+    """Ctrl+C ends the loop between frames. A KeyboardInterrupt inside a Tk redraw surfaces as a TclError."""
+    old = signal.signal(signal.SIGINT, lambda *_: setattr(view, "stop", True))
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGINT, old)
 
 
 def cmd_live(args) -> None:
     from .plotting import SodarView
 
+    if args.record is not None and args.blocking:
+        raise SystemExit("error: --record does not work with --blocking")
     cfg = _config(args)
     print(cfg.summary())
     print("\nClose the plot window or press Ctrl+C to stop.")
     view = SodarView(cfg, blit=not args.blocking)
     view.show_window()
-    # Ctrl+C ends the loop between frames. A KeyboardInterrupt inside a Tk redraw surfaces as a TclError.
-    old = signal.signal(signal.SIGINT, lambda *_: setattr(view, "stop", True))
-    try:
+    with _ctrl_c_stops(view):
         (_live_blocking if args.blocking else _live_stream)(args, cfg, view)
-    finally:
-        signal.signal(signal.SIGINT, old)
     if args.save:
         view.save(args.save)
         print(f"saved {args.save}")
@@ -189,7 +219,81 @@ def cmd_capture(args) -> None:
     print(f"saved {len(rx)} samples to {args.out}; peak {20*np.log10(np.abs(rx).max()+1e-12):.1f} dBFS")
 
 
+def _replay_recording(args) -> None:
+    from .recording import apply_settings, load, replay_frames
+    from .tracking import Tracker, TrackerConfig
+
+    try:
+        x, cfg, meta = load(args.file)
+        cfg, tcfg = apply_settings(cfg, TrackerConfig(), args.set)
+        mic = x[:, meta["channel"] if args.channel is None else args.channel]
+    except (OSError, ValueError, IndexError) as e:
+        raise SystemExit(f"error: {e}")
+    print(f"{args.file}: {len(x) / cfg.fs:.1f} s, {x.shape[1]} channel(s), recorded {meta['started']}"
+          + (f", \"{meta['note']}\"" if meta.get("note") else ""))
+    if args.set:
+        print("changed: " + ", ".join(args.set))
+
+    view = None
+    if not args.fast:
+        from .plotting import SodarView
+        view = SodarView(cfg)
+        view.show_window()
+    tracker = Tracker(tcfg, cpi_s=cfg.cpi_s)
+    n = n_dets = shown = most = 0
+    ids, db, rows = set(), [], []
+    frame = tracks = None
+    start = None
+    with _ctrl_c_stops(view) if view else contextlib.nullcontext():
+        for frame in replay_frames(cfg, mic):
+            t = frame.end_sample / cfg.fs
+            tracks = tracker.update(t, frame.detections)
+            n += 1
+            n_dets += len(frame.detections)
+            shown += bool(tracks)
+            most = max(most, len(tracks))
+            ids |= {tr.id for tr in tracks}
+            db.append(frame.rd.direct_path_db)
+            rows += [(f"{t:.3f}", tr.id, f"{tr.range_m:.4f}", f"{tr.velocity_mps:.4f}", f"{tr.snr_db:.1f}",
+                      int(tr.last_hit_s == t)) for tr in tracks]
+            if args.verbose:
+                for e in tracker.events:
+                    print(f"[{t:7.2f} s] {e}")
+            if view is None:
+                continue
+            now = time.perf_counter()
+            start = now - t / args.speed if start is None else start
+            ahead = start + t / args.speed - now
+            if ahead > -0.05:            # otherwise drawing is too slow: skip this picture, not the processing
+                view.update(frame.rd, frame.detections,
+                            f"REPLAY {t:.1f} / {len(x) / cfg.fs:.1f} s   {len(tracks)} target(s)   "
+                            f"direct path {frame.rd.direct_path_db:.0f} dB", tracks=tracks)
+            if not view.pause():
+                break
+            time.sleep(max(0.0, min(ahead, 0.5)))
+    if not n:
+        raise SystemExit("error: the recording is too short to process")
+    print(f"{n} frames: {n_dets / n:.2f} detections per frame, target shown in {100 * shown / n:.0f}% of frames, "
+          f"{len(ids)} target id(s), at most {most} at once, direct path {np.median(db):.0f} dB")
+    if args.tracks:
+        Path(args.tracks).parent.mkdir(parents=True, exist_ok=True)
+        with open(args.tracks, "w", newline="", encoding="utf8") as f:
+            w = csv.writer(f)
+            w.writerow(("time_s", "id", "range_m", "speed_mps", "snr_db", "detected"))
+            w.writerows(rows)
+        print(f"saved {len(rows)} track points to {args.tracks}")
+    if args.save:
+        if view is None or view.stop:
+            from .plotting import SodarView
+            view = SodarView(cfg, blit=False)
+            view.update(frame.rd, frame.detections, f"replay, {n} frames", tracks=tracks)
+        view.save(args.save)
+        print(f"saved {args.save}")
+
+
 def cmd_replay(args) -> None:
+    if not args.file.lower().endswith(".npz"):
+        return _replay_recording(args)
     data = np.load(args.file)
     stored = json.loads(str(data["config"]))
     names = {f.name for f in fields(SodarConfig)}
@@ -250,6 +354,11 @@ def main(argv=None) -> None:
     sp.add_argument("--frames", type=int, default=0, help="stop after this many display frames (0 = until closed)")
     sp.add_argument("--blocking", action="store_true", help="old mode: play and process one CPI at a time")
     sp.add_argument("--save", help="save the last plot to this PNG")
+    sp.add_argument("--record", nargs="?", const="", metavar="FILE",
+                    help="save the session for replay; without FILE: recordings/sodar_DATE_TIME.wav in the project")
+    sp.add_argument("--note", default="", help="text stored with the recording")
+    sp.add_argument("--keep-speech", action="store_true",
+                    help="record the full sound; normally everything well below the chirps (speech) is filtered out")
     sp.add_argument("-v", "--verbose", action="count", default=0,
                     help="print track events (confirmed/lost); -vv also prints every detection")
     sp.add_argument("--no-tracking", action="store_true", help="circle every detection instead of confirmed tracks")
@@ -262,11 +371,20 @@ def main(argv=None) -> None:
     sp.add_argument("--api", choices=("wasapi", "mme"), default="wasapi")
     sp.set_defaults(fn=cmd_capture)
 
-    sp = sub.add_parser("replay", help="process a captured .npz file")
+    sp = sub.add_parser("replay", help="replay a recording (.wav), or process one captured CPI (.npz)")
     sp.add_argument("file")
+    sp.add_argument("--set", action="append", default=[], metavar="NAME=VALUE",
+                    help="change a detection or tracker setting, e.g. cfar_pfa=1e-8 or coast_s=2; repeatable")
+    sp.add_argument("--fast", action="store_true", help="no window; process as fast as possible")
+    sp.add_argument("--speed", type=float, default=1.0, help="playback speed (1 = real time)")
+    sp.add_argument("--channel", type=int, help="microphone channel to use (0 or 1)")
+    sp.add_argument("--tracks", metavar="FILE", help="save the targets over time to this CSV")
+    sp.add_argument("-v", "--verbose", action="count", default=0, help="print track events")
     sp.add_argument("--save")
     sp.add_argument("--show", action="store_true")
     sp.set_defaults(fn=cmd_replay)
 
     args = p.parse_args(argv)
+    if getattr(args, "speed", 1.0) <= 0:
+        p.error("--speed must be above 0")
     args.fn(args)

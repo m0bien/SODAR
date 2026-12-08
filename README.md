@@ -6,7 +6,7 @@ and shows a range-Doppler map.
 
 | Folder | What's inside |
 |---|---|
-| `python/` | **Current version (v0.4, Dec 2026).** Live radar at about 30 fps with target tracking, simulator, tests. See `python/README.md` |
+| `python/` | **Current version (v0.5, Dec 2026).** Live radar at about 30 fps with target tracking, simulator, tests. See `python/README.md` |
 | `matlab/` | My MATLAB work. `SODARver2.m` (phase II main), `SODAR_TX.m` (waveform transmitter), `SODAR_FMCW.m`, `SODAR_MMF.m`, `AudioRadar.m`, `RxMicResponse.m`, `SODAR.mlapp` (App Designer GUI) with `SODAR_exported.m`, and the test data `FMCWwaveform.csv` and `mcchirp.mat` |
 | `matlab/simulation/` | `sodar_equation.m` (range equation) and `air_absorption.m` (not in Git) |
 | `docs/` (not in Git) | Feasibility Study v1.1 (2015), SODAR CW write-up and concept slides |
