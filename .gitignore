@@ -1,0 +1,15 @@
+# Kept on this PC only: other people's work or large files
+/renzym-app-v0.5/
+/references/
+/docs/
+/matlab/simulation/air_absorption.m
+
+# Generated files and room recordings
+.venv/
+__pycache__/
+.pytest_cache/
+*.egg-info/
+out/
+*.npz
+*.npy
+*.asv

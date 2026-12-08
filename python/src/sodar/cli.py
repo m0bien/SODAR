@@ -1,0 +1,272 @@
+"""Command line: python -m sodar {info,devices,simulate,live,capture,replay}."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import signal
+import time
+from dataclasses import asdict, fields
+
+import numpy as np
+
+from .config import WAVEFORMS, SodarConfig
+from .detection import detect
+from .processing import range_doppler
+from .simulate import Target, simulate_rx
+from .waveforms import frames_to_transmit
+
+WEAK_DIRECT_PATH_DB = 8.0   # below this the direct path is not reliably found (normally 14-19 dB)
+
+
+def _config(args) -> SodarConfig:
+    changes = {k: getattr(args, k) for k in ("waveform", "f_start", "f_stop", "pulse_s", "pri_samples",
+                                              "n_pulses", "temperature_c", "direct_path_m", "amplitude")
+               if getattr(args, k, None) is not None}
+    return SodarConfig(**changes).validate()
+
+
+def _device(text):
+    if text is None:
+        return None
+    parts = [int(p) if p.strip().isdigit() else p for p in text.split(",")]
+    return parts[0] if len(parts) == 1 else tuple(parts)
+
+
+def _target(text: str) -> Target:
+    vals = [float(v) for v in text.split(",")]
+    return Target(*vals)
+
+
+def _print_dets(dets) -> None:
+    if not dets:
+        print("  no detections")
+    for d in dets:
+        print(f"  range {d.range_m:6.3f} m   speed {d.velocity_mps:+6.3f} m/s   SNR {d.snr_db:5.1f} dB")
+
+
+def cmd_info(args) -> None:
+    print(_config(args).summary())
+
+
+def cmd_devices(args) -> None:
+    from .audio import list_devices
+    print(list_devices())
+
+
+def cmd_simulate(args) -> None:
+    cfg = _config(args)
+    targets = [_target(t) for t in args.target] or [Target(1.0, 0.2), Target(1.4, -0.3, 2.0)]
+    clutter = [_target(t) for t in args.clutter] if args.clutter else [Target(0.6, 0, 3), Target(1.8, 0, 5)]
+    rx = simulate_rx(cfg, targets, frames_to_transmit(cfg, args.warmup), clutter=clutter,
+                     latency_samples=args.latency, noise_std=args.noise)
+    rd = range_doppler(cfg, rx, skip_pulses=args.warmup)
+    dets = detect(cfg, rd)
+    t_mid = (args.warmup + cfg.n_pulses / 2) * cfg.pri_s
+    print("simulated targets (range at mid-CPI):")
+    for t in targets:
+        print(f"  range {t.range_at(t_mid):6.3f} m   speed {t.velocity_mps:+6.3f} m/s")
+    print(f"latency recovered: {rd.direct_path_bin} (mod PRI), expected "
+          f"{round(args.latency + cfg.direct_path_m / cfg.c * cfg.fs) % cfg.pri_samples}")
+    print("detections:")
+    _print_dets(dets)
+    if args.save or args.show:
+        from .plotting import SodarView
+        view = SodarView(cfg, blit=False)
+        view.update(rd, dets, f"simulation, {cfg.waveform}")
+        if args.save:
+            view.save(args.save)
+            print(f"saved {args.save}")
+        if args.show:
+            view.plt.show()
+
+
+def _live_blocking(args, cfg, view) -> None:
+    from .audio import record_cpi
+
+    n = 0
+    while args.frames == 0 or n < args.frames:
+        t0 = time.perf_counter()
+        rx = record_cpi(cfg, warmup=args.warmup, device=_device(args.device), api=args.api)
+        rd = range_doppler(cfg, rx, skip_pulses=args.warmup)
+        dets = detect(cfg, rd)
+        view.update(rd, dets, f"CPI {n}: {len(dets)} detection(s), direct path {rd.direct_path_db:.0f} dB, "
+                              f"{time.perf_counter() - t0:.2f} s")
+        if args.verbose:
+            print(f"CPI {n}:")
+            _print_dets(dets)
+        n += 1
+        if not view.pause():
+            break
+
+
+def lost_signal_message(db: float, speaker: str, exclusive: bool) -> str:
+    """Why the mic may not be hearing the chirps, most likely cause first."""
+    from .audio import is_headphones
+
+    msg = f"direct path lost ({db:.0f} dB): the mic cannot hear the chirps from '{speaker}'. "
+    if is_headphones(speaker):
+        return msg + "These are headphones; disconnect them or choose a loudspeaker with --device (see: sodar devices)."
+    if not exclusive:
+        return msg + ("Check the volume. Windows may also be filtering the mic on this audio path: turn off "
+                      "'Audio enhancements' for the microphone in Sound settings.")
+    return msg + "Check that the speaker volume is up and neither the speaker nor the mic is muted."
+
+
+def _live_stream(args, cfg, view) -> None:
+    from .stream import AudioStreamer, LiveProcessor
+    from .tracking import Tracker
+
+    proc = LiveProcessor(cfg)
+    tracker = Tracker(cpi_s=cfg.cpi_s)
+    n, fps, t_last = 0, 0.0, time.perf_counter()
+    weak_since, next_warning = None, 0.0
+    with AudioStreamer(cfg, proc, device=_device(args.device), api=args.api) as audio:
+        print(f"audio: {audio.description}")
+        if audio.warning:
+            print(f"WARNING: {audio.warning}")
+        while args.frames == 0 or n < args.frames:
+            frame = proc.latest()
+            if frame is None:
+                if not view.pause(0.005):
+                    break
+                time.sleep(0.003)
+                continue
+            now = time.perf_counter()
+            fps = 0.9 * fps + 0.1 / max(now - t_last, 1e-3) if n else 0.0
+            t_last = now
+            rd, dets = frame.rd, frame.detections
+            t = frame.end_sample / cfg.fs
+            tracks = tracker.update(t, dets)
+            # watchdog: without a clear direct path there is no range zero and the map is meaningless
+            weak_since = (weak_since if weak_since is not None else t) if rd.direct_path_db < WEAK_DIRECT_PATH_DB else None
+            lost = weak_since is not None and t - weak_since > 1.0
+            if lost and t >= next_warning:
+                print(f"[{t:7.2f} s] WARNING: {lost_signal_message(rd.direct_path_db, audio.speaker, audio.exclusive)}")
+                next_warning = t + 30.0
+            title = (f"{len(tracks)} target(s)   {fps:4.1f} fps   direct path {rd.direct_path_db:.0f} dB   "
+                     f"dropouts {audio.dropouts}")
+            if lost:
+                title = f"NO DIRECT PATH: mic not hearing the speaker   ({rd.direct_path_db:.0f} dB)"
+            view.update(rd, dets, title, tracks=None if args.no_tracking else tracks)
+            if args.verbose:
+                for e in tracker.events:
+                    print(f"[{t:7.2f} s] {e}")
+                if args.verbose > 1:
+                    for d in dets:
+                        print(f"[{t:7.2f} s]   detection {d.range_m:6.3f} m {d.velocity_mps:+6.3f} m/s {d.snr_db:5.1f} dB")
+            n += 1
+            if not view.pause():
+                break
+    print(f"{n} frames, about {fps:.1f} fps, {audio.dropouts} audio dropouts, {proc.relocks} range-zero relocks, "
+          f"{tracker._next_id - 1} tracks started")
+
+
+def cmd_live(args) -> None:
+    from .plotting import SodarView
+
+    cfg = _config(args)
+    print(cfg.summary())
+    print("\nClose the plot window or press Ctrl+C to stop.")
+    view = SodarView(cfg, blit=not args.blocking)
+    view.show_window()
+    # Ctrl+C ends the loop between frames. A KeyboardInterrupt inside a Tk redraw surfaces as a TclError.
+    old = signal.signal(signal.SIGINT, lambda *_: setattr(view, "stop", True))
+    try:
+        (_live_blocking if args.blocking else _live_stream)(args, cfg, view)
+    finally:
+        signal.signal(signal.SIGINT, old)
+    if args.save:
+        view.save(args.save)
+        print(f"saved {args.save}")
+
+
+def cmd_capture(args) -> None:
+    from .audio import record_cpi
+    cfg = _config(args)
+    rx = record_cpi(cfg, warmup=args.warmup, device=_device(args.device), api=args.api)
+    np.savez_compressed(args.out, rx=rx, warmup=args.warmup, config=json.dumps(asdict(cfg)))
+    print(f"saved {len(rx)} samples to {args.out}; peak {20*np.log10(np.abs(rx).max()+1e-12):.1f} dBFS")
+
+
+def cmd_replay(args) -> None:
+    data = np.load(args.file)
+    stored = json.loads(str(data["config"]))
+    names = {f.name for f in fields(SodarConfig)}
+    cfg = SodarConfig(**{k: tuple(v) if isinstance(v, list) else v for k, v in stored.items() if k in names})
+    rd = range_doppler(cfg, data["rx"], skip_pulses=int(data["warmup"]))
+    dets = detect(cfg, rd)
+    print(f"direct path at bin {rd.direct_path_bin}, {rd.direct_path_db:.1f} dB above median")
+    _print_dets(dets)
+    if args.save or args.show:
+        from .plotting import SodarView
+        view = SodarView(cfg, blit=False)
+        view.update(rd, dets, f"replay {args.file}")
+        if args.save:
+            view.save(args.save)
+        if args.show:
+            view.plt.show()
+
+
+def main(argv=None) -> None:
+    p = argparse.ArgumentParser(prog="sodar", description="Sound radar with a PC speaker and microphone.")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    def radar_opts(sp):
+        g = sp.add_argument_group("radar settings (defaults: python -m sodar info)")
+        g.add_argument("--waveform", choices=WAVEFORMS)
+        g.add_argument("--f-start", dest="f_start", type=float, help="Hz")
+        g.add_argument("--f-stop", dest="f_stop", type=float, help="Hz")
+        g.add_argument("--pulse", dest="pulse_s", type=float, help="pulse length in seconds")
+        g.add_argument("--pri", dest="pri_samples", type=int, help="PRI in samples")
+        g.add_argument("--pulses", dest="n_pulses", type=int, help="pulses per CPI")
+        g.add_argument("--temperature", dest="temperature_c", type=float, help="deg C")
+        g.add_argument("--mic-distance", dest="direct_path_m", type=float, help="speaker-to-mic distance (m)")
+        g.add_argument("--amplitude", type=float, help="playback level, 0-1")
+        sp.add_argument("--warmup", type=int, default=16, help="PRIs played before each CPI (covers device latency)")
+
+    sp = sub.add_parser("info", help="show the radar settings and what they give")
+    radar_opts(sp); sp.set_defaults(fn=cmd_info)
+
+    sp = sub.add_parser("devices", help="list audio devices")
+    sp.set_defaults(fn=cmd_devices)
+
+    sp = sub.add_parser("simulate", help="run the processing on a simulated scene")
+    radar_opts(sp)
+    sp.add_argument("--target", action="append", default=[], metavar="R,V[,S]",
+                    help="moving target: range m, speed m/s (+ away), strength; repeatable")
+    sp.add_argument("--clutter", action="append", default=[], metavar="R,0[,S]", help="static object; repeatable")
+    sp.add_argument("--latency", type=int, default=2500, help="simulated device latency in samples")
+    sp.add_argument("--noise", type=float, default=1e-3, help="noise standard deviation")
+    sp.add_argument("--save", help="save the plot to this PNG")
+    sp.add_argument("--show", action="store_true", help="open the plot window")
+    sp.set_defaults(fn=cmd_simulate)
+
+    sp = sub.add_parser("live", help="run with the speaker and microphone")
+    radar_opts(sp)
+    sp.add_argument("--device", help="input,output device (index or name); default: the API's default devices")
+    sp.add_argument("--api", choices=("wasapi", "mme"), default="wasapi",
+                    help="audio path: wasapi = exclusive mode, bypasses Windows voice processing (default); mme = shared")
+    sp.add_argument("--frames", type=int, default=0, help="stop after this many display frames (0 = until closed)")
+    sp.add_argument("--blocking", action="store_true", help="old mode: play and process one CPI at a time")
+    sp.add_argument("--save", help="save the last plot to this PNG")
+    sp.add_argument("-v", "--verbose", action="count", default=0,
+                    help="print track events (confirmed/lost); -vv also prints every detection")
+    sp.add_argument("--no-tracking", action="store_true", help="circle every detection instead of confirmed tracks")
+    sp.set_defaults(fn=cmd_live)
+
+    sp = sub.add_parser("capture", help="record one CPI to a .npz file for later replay")
+    radar_opts(sp)
+    sp.add_argument("out")
+    sp.add_argument("--device")
+    sp.add_argument("--api", choices=("wasapi", "mme"), default="wasapi")
+    sp.set_defaults(fn=cmd_capture)
+
+    sp = sub.add_parser("replay", help="process a captured .npz file")
+    sp.add_argument("file")
+    sp.add_argument("--save")
+    sp.add_argument("--show", action="store_true")
+    sp.set_defaults(fn=cmd_replay)
+
+    args = p.parse_args(argv)
+    args.fn(args)

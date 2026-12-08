@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "sodar"
+version = "0.4.0"
+description = "Sound radar (SODAR) with a PC speaker and microphone"
+requires-python = ">=3.10"
+dependencies = ["numpy", "scipy", "matplotlib", "sounddevice"]
+
+[project.optional-dependencies]
+test = ["pytest"]
+
+[project.scripts]
+sodar = "sodar.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

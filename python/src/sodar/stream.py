@@ -1,0 +1,193 @@
+"""Continuous live radar: one full-duplex audio stream plus a sliding-window processor.
+
+The speaker plays the pulse train without gaps. The microphone samples go into a ring buffer.
+Whenever the display is ready for a new frame, the processor takes the most recent CPI from the
+buffer and runs the usual chain on it. CPIs overlap, so the display refreshes as fast as
+processing and drawing allow; it does not wait for a fresh CPI each time.
+
+Input and output run in the same stream with the same sample clock, so mic sample k and speaker
+sample k are a fixed latency apart for the whole session. Windows are cut on PRI boundaries of
+that shared counter, so the direct path stays in the same range bin from one update to the next.
+"""
+
+from __future__ import annotations
+
+import threading
+from dataclasses import dataclass
+
+import numpy as np
+
+from .config import SodarConfig
+from .detection import Detection, detect
+from .processing import RangeDoppler, range_doppler
+from .waveforms import pulse_train
+
+
+class RingBuffer:
+    """Single-writer (audio thread) / single-reader float ring buffer with an absolute sample counter."""
+
+    def __init__(self, capacity: int):
+        self.buf = np.zeros(capacity, dtype=np.float32)
+        self.cap = capacity
+        self.total = 0           # samples written since start
+        self.lock = threading.Lock()
+
+    def write(self, x: np.ndarray) -> None:
+        x = np.asarray(x, dtype=np.float32).ravel()
+        with self.lock:
+            n = len(x)
+            if n >= self.cap:
+                x, skipped = x[-self.cap:], n - self.cap
+            else:
+                skipped = 0
+            i = (self.total + skipped) % self.cap
+            first = min(len(x), self.cap - i)
+            self.buf[i: i + first] = x[:first]
+            self.buf[: len(x) - first] = x[first:]
+            self.total += n
+
+    def latest_aligned(self, n: int, align: int) -> tuple[np.ndarray, int] | None:
+        """The last n samples ending on a multiple of `align` (counted from the start), and that end index."""
+        with self.lock:
+            end = self.total - self.total % align
+            start = end - n
+            if start < 0 or start < self.total - self.cap:
+                return None
+            idx = np.arange(start, end) % self.cap
+            return self.buf[idx].astype(np.float64), end
+
+
+@dataclass
+class Frame:
+    rd: RangeDoppler
+    detections: list[Detection]
+    end_sample: int          # stream position of the window end
+    relocked: bool           # range zero was re-calibrated on this frame
+
+
+class LiveProcessor:
+    """Feeds on microphone chunks (push) and returns the newest processed CPI on demand (latest)."""
+
+    def __init__(self, cfg: SodarConfig, warmup_s: float = 0.3, relock_after: int = 5, tolerance_bins: int = 8):
+        self.cfg = cfg
+        P = cfg.pri_samples
+        self.window = (cfg.n_pulses + 2) * P            # CPI + tail for the matched filter
+        self.ring = RingBuffer(4 * self.window)
+        self.warmup = int(np.ceil(warmup_s * cfg.fs / P)) * P
+        self.relock_after = relock_after
+        self.tolerance = tolerance_bins
+        self.locked_bin: int | None = None
+        self._mismatch = 0
+        self._last_end = -1
+        self.relocks = 0
+
+    def push(self, mic: np.ndarray) -> None:
+        self.ring.write(mic)
+
+    @property
+    def samples_seen(self) -> int:
+        return self.ring.total
+
+    def _update_lock(self, measured: int) -> bool:
+        """Follow small moves of range zero (clock drift); accept a jump only after several frames agree (audio dropout)."""
+        P = self.cfg.pri_samples
+        if self.locked_bin is None:
+            self.locked_bin = measured
+            return True
+        diff = (measured - self.locked_bin + P // 2) % P - P // 2
+        if abs(diff) <= self.tolerance:
+            self.locked_bin = measured      # follow slow clock drift
+            self._mismatch = 0
+            return False
+        self._mismatch += 1
+        if self._mismatch >= self.relock_after:
+            self.locked_bin, self._mismatch = measured, 0
+            self.relocks += 1
+            return True
+        return False
+
+    def latest(self) -> Frame | None:
+        """Process the most recent CPI, or return None if nothing new has arrived since the last call."""
+        if self.ring.total < self.warmup + self.window:
+            return None
+        got = self.ring.latest_aligned(self.window, self.cfg.pri_samples)
+        if got is None:
+            return None
+        rx, end = got
+        if end == self._last_end:
+            return None
+        self._last_end = end
+        rd = range_doppler(self.cfg, rx, skip_pulses=0, direct_path_bin=self.locked_bin)
+        relocked = self._update_lock(rd.measured_direct_path_bin)
+        if relocked and rd.direct_path_bin != self.locked_bin:
+            rd = range_doppler(self.cfg, rx, skip_pulses=0, direct_path_bin=self.locked_bin)
+        return Frame(rd, detect(self.cfg, rd), end, relocked)
+
+
+class AudioStreamer:
+    """Opens a full-duplex sounddevice stream that plays the pulse train forever and feeds the processor.
+
+    Use as a context manager. `device` is None (the API's defaults) or (input, output). `api` is "wasapi"
+    (exclusive mode; bypasses Windows voice processing, which otherwise cancels the chirps within seconds)
+    or "mme". If WASAPI cannot be opened it falls back to MME and sets `warning`.
+    """
+
+    def __init__(self, cfg: SodarConfig, processor: LiveProcessor, device=None, channel: int = 0,
+                 blocksize: int = 0, latency: str | float = "low", api: str = "wasapi"):
+        self.cfg = cfg
+        self.proc = processor
+        self.device = device
+        self.api = api
+        self.description = ""
+        self.speaker = ""
+        self.exclusive = False
+        self.warning = ""
+        self.channel = channel
+        self.blocksize = blocksize
+        self.latency = latency
+        self.frame = pulse_train(cfg, 1).astype(np.float32)
+        self.phase = 0
+        self.dropouts = 0
+        self.stream = None
+
+    def _callback(self, indata, outdata, frames, time, status):
+        if status:
+            self.dropouts += 1
+        P = self.cfg.pri_samples
+        outdata[:, 0] = self.frame[(self.phase + np.arange(frames)) % P]
+        if outdata.shape[1] > 1:
+            outdata[:, 1:] = 0
+        self.phase = (self.phase + frames) % P
+        self.proc.push(indata[:, self.channel])
+
+    def __enter__(self) -> "AudioStreamer":
+        import sounddevice as sd
+
+        from .audio import open_args
+
+        def open_(api):
+            a = open_args(self.device, api, self.cfg.fs)
+            self.speaker = a["speaker"]
+            self.exclusive = a["extra_settings"] is not None
+            self.description = a["description"]
+            return sd.Stream(
+                samplerate=self.cfg.fs, channels=(max(a["channels"][0], self.channel + 1), a["channels"][1]),
+                dtype="float32", device=a["device"], blocksize=self.blocksize, latency=self.latency,
+                extra_settings=a["extra_settings"], callback=self._callback,
+            )
+
+        try:
+            self.stream = open_(self.api)
+        except sd.PortAudioError as e:
+            if self.api != "wasapi" or self.device is not None:
+                raise
+            self.warning = (f"WASAPI exclusive failed ({e}); using MME. Windows voice processing may cancel the "
+                            "chirps: turn off 'Audio enhancements' for the microphone in Sound settings.")
+            self.stream = open_("mme")
+        self.stream.start()
+        return self
+
+    def __exit__(self, *exc) -> None:
+        if self.stream is not None:
+            self.stream.stop()
+            self.stream.close()
