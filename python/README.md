@@ -7,7 +7,7 @@ MATLAB work in `../matlab`.
 ## Setup (once)
 
 ```powershell
-cd "C:\Users\m_mub\Claude Codes\SODAR\python"
+cd SODAR\python
 python -m venv --system-site-packages .venv
 .venv\Scripts\python -m pip install -e .
 ```
