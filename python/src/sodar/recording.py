@@ -32,7 +32,7 @@ STEP_PULSES = 2          # replay: one frame every 2 PRIs (37.5 per second), clo
 
 # settings that describe the received side, so they can be changed after recording
 REPLAY_FIELDS = ("n_pulses", "temperature_c", "direct_path_m", "cfar_guard", "cfar_train", "cfar_pfa",
-                 "min_range_m", "min_speed_bins")
+                 "min_range_m", "min_speed_bins", "weak_echo_db")
 
 
 def default_path(now: datetime | None = None) -> Path:

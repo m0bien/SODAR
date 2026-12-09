@@ -71,6 +71,10 @@ Unconfirmed detections are linked frame to frame by nearest neighbour inside a n
 ±35 cm and ±0.25 m/s as its own, and absorbs other tracks there. Two people closer than that, moving alike,
 show as one target. Reflections via a wall can still appear as a second target further away.
 
+**Ghosts.** A person's reflections off walls and furniture look like weaker targets moving the same way. Echoes more
+than 10 dB below the strongest one moving in that direction are ignored (`weak_echo_db`). This can hide
+a second person who reflects weakly and moves the same way; try `--set weak_echo_db=20` on a recording.
+
 **Turning round.** The radar is blind near zero speed, so a target vanishes as it turns. It is kept for 1.5 s,
 its predicted motion slows to a stop, and it accepts a nearby detection in any direction, keeping its id. The
 cost: a target that really leaves stays on screen about 1 s longer, and people crossing closely can swap ids.
@@ -95,6 +99,10 @@ be intelligible. `--keep-speech` turns this off, and chirps starting at a low fr
 `*.wav` are kept out of Git.
 
 ## How it works
+
+Range zero: several copies of the chirp can reach the mic almost equally strong. In live mode the first 30 frames
+vote for one, and range zero stays on it (following clock drift) while it is within 6 dB of the strongest. After
+an audio slip it takes about 1 s to move.
 
 ```
 speaker ── LFM pulse every PRI ──► room ──► microphone

@@ -32,6 +32,7 @@ class SodarConfig:
     cfar_train: tuple[int, int] = (6, 24)    # (Doppler bins, range bins) each side
     cfar_pfa: float = 1e-6
     min_range_m: float = 0.20        # ignore detections closer than this (speaker/mic leakage)
+    weak_echo_db: float = 10.0       # ignore echoes this much weaker than the strongest one moving the same way (ghosts)
     min_speed_bins: int = 1          # ignore detections within this many speed bins of zero (static residue)
 
     # ----- derived -----

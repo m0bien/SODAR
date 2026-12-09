@@ -68,7 +68,8 @@ class Frame:
 class LiveProcessor:
     """Feeds on microphone chunks (push) and returns the newest processed CPI on demand (latest)."""
 
-    def __init__(self, cfg: SodarConfig, warmup_s: float = 0.3, relock_after: int = 5, tolerance_bins: int = 8):
+    def __init__(self, cfg: SodarConfig, warmup_s: float = 0.3, relock_after: int = 30, tolerance_bins: int = 8,
+                 hold_db: float = 6.0, vote_frames: int = 30):
         self.cfg = cfg
         P = cfg.pri_samples
         self.window = (cfg.n_pulses + 2) * P            # CPI + tail for the matched filter
@@ -77,6 +78,9 @@ class LiveProcessor:
         self.relock_after = relock_after
         self.tolerance = tolerance_bins
         self.locked_bin: int | None = None
+        self.hold_db = hold_db
+        self.vote_frames = vote_frames
+        self._votes: list[int] = []
         self._mismatch = 0
         self._last_end = -1
         self.relocks = 0
@@ -88,22 +92,40 @@ class LiveProcessor:
     def samples_seen(self) -> int:
         return self.ring.total
 
-    def _update_lock(self, measured: int) -> bool:
-        """Follow small moves of range zero (clock drift); accept a jump only after several frames agree (audio dropout)."""
+    def _update_lock(self, measured: int, arrivals: np.ndarray) -> bool:
+        """Keep range zero on one arrival of the chirp; returns True when it moves to another one.
+
+        Several arrivals can be almost equally strong (speaker, desk, wall), so the one measured in a single frame
+        flips between them. The first frames vote. After that range zero follows its own arrival (clock drift)
+        as long as that is within `hold_db` of the strongest, and moves only after `relock_after` weak frames in
+        a row (audio dropout, or something moved).
+        """
         P = self.cfg.pri_samples
-        if self.locked_bin is None:
-            self.locked_bin = measured
-            return True
-        diff = (measured - self.locked_bin + P // 2) % P - P // 2
-        if abs(diff) <= self.tolerance:
-            self.locked_bin = measured      # follow slow clock drift
-            self._mismatch = 0
-            return False
+        near = lambda a, b: abs((a - b + P // 2) % P - P // 2) <= self.tolerance
+
+        if len(self._votes) < self.vote_frames:
+            self._votes.append(measured)
+            counts = [sum(near(a, b) for b in self._votes) for a in self._votes]
+            # most votes wins; the latest vote of the winning group is the freshest position
+            best = max(range(len(counts)), key=lambda i: (counts[i], i))
+            moved = self.locked_bin is None or not near(self._votes[best], self.locked_bin)
+            self.locked_bin = self._votes[best]
+            return moved
+
+        # the arrival range zero is on: the strongest local peak close to the last position
+        idx = (self.locked_bin + np.arange(-4, 5)) % P
+        peak = (arrivals[idx] >= arrivals[(idx - 1) % P]) & (arrivals[idx] >= arrivals[(idx + 1) % P])
+        if peak.any():
+            k = int(idx[np.argmax(np.where(peak, arrivals[idx], -1.0))])
+            if arrivals[k] >= arrivals.max() * 10 ** (-self.hold_db / 20):
+                self.locked_bin, self._mismatch = k, 0
+                return False
         self._mismatch += 1
         if self._mismatch >= self.relock_after:
+            moved = not near(measured, self.locked_bin)
             self.locked_bin, self._mismatch = measured, 0
-            self.relocks += 1
-            return True
+            self.relocks += moved
+            return moved
         return False
 
     def latest(self) -> Frame | None:
@@ -118,7 +140,7 @@ class LiveProcessor:
             return None
         self._last_end = end
         rd = range_doppler(self.cfg, rx, skip_pulses=0, direct_path_bin=self.locked_bin)
-        relocked = self._update_lock(rd.measured_direct_path_bin)
+        relocked = self._update_lock(rd.measured_direct_path_bin, rd.arrivals)
         if relocked and rd.direct_path_bin != self.locked_bin:
             rd = range_doppler(self.cfg, rx, skip_pulses=0, direct_path_bin=self.locked_bin)
         return Frame(rd, detect(self.cfg, rd), end, relocked)

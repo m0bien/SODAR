@@ -17,6 +17,7 @@ class Detection:
     range_m: float
     velocity_mps: float
     snr_db: float      # cell power over the CFAR noise estimate
+    power_db: float = 0.0   # cell power over the median of the whole map
 
 
 def ca_cfar_2d(power: np.ndarray, guard: tuple[int, int], train: tuple[int, int], pfa: float) -> tuple[np.ndarray, np.ndarray]:
@@ -49,13 +50,23 @@ def detect(cfg: SodarConfig, rd: RangeDoppler, max_detections: int = 10) -> list
     cell = max(3, int(round(cfg.range_resolution_m / cfg.range_bin_m)) * 2 + 1)
     peaks = hits & (rd.power == maximum_filter(rd.power, size=(5, cell), mode=("wrap", "nearest")))
 
+    floor = np.median(rd.power) + 1e-30
     di, ri = np.nonzero(peaks)
+    # ghosts: a moving person's reflections off walls and desk appear at other ranges, moving the same way but weaker
+    keep = np.ones(len(di), dtype=bool)
+    away = rd.velocity_mps[di] > 0
+    for side in (away, ~away):
+        if side.any():
+            keep &= ~side | (rd.power[di, ri] >= rd.power[di[side], ri[side]].max() * 10 ** (-cfg.weak_echo_db / 10))
+    di, ri = di[keep], ri[keep]
+
     order = np.argsort(rd.power[di, ri])[::-1][:max_detections]
     return [
         Detection(
             range_m=float(rd.range_m[r]),
             velocity_mps=float(rd.velocity_mps[d]),
             snr_db=float(10 * np.log10(rd.power[d, r] / noise[d, r])),
+            power_db=float(10 * np.log10(rd.power[d, r] / floor)),
         )
         for d, r in zip(di[order], ri[order])
     ]

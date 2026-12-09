@@ -21,6 +21,7 @@ class RangeDoppler:
     profiles: np.ndarray         # (n_pulses, n_range) complex range profiles before clutter removal
     direct_path_bin: int         # direct-path bin used as range zero (latency mod PRI)
     direct_path_db: float        # direct-path peak, dB relative to the median of the mean profile
+    arrivals: np.ndarray | None = None   # strength of each arrival over the PRI (see fold_pulses)
     measured_direct_path_bin: int = -1   # what this CPI measured (differs from the above when a locked value was passed in)
 
     def power_db(self, floor_db: float = -60.0) -> np.ndarray:
@@ -38,6 +39,16 @@ def matched_filter(cfg: SodarConfig, rx: np.ndarray) -> np.ndarray:
     return y[: len(rx)] / np.sum(np.abs(ref_a) ** 2)
 
 
+def fold_pulses(cfg: SodarConfig, y: np.ndarray, skip_pulses: int) -> np.ndarray:
+    """Mean |y| over pulses, per sample of the PRI: how strong each arrival is."""
+    P = cfg.pri_samples
+    frames = y[skip_pulses * P:]
+    n = len(frames) // P
+    if n < 1:
+        raise ValueError("recording too short for the requested warm-up")
+    return np.abs(frames[: n * P]).reshape(n, P).mean(axis=0)
+
+
 def find_direct_path(cfg: SodarConfig, y: np.ndarray, skip_pulses: int,
                      within_db: float = 3.0, lookback_m: float = 0.25) -> tuple[int, float]:
     """Fold |y| modulo the PRI and return the direct-path bin and its prominence in dB.
@@ -47,11 +58,7 @@ def find_direct_path(cfg: SodarConfig, y: np.ndarray, skip_pulses: int,
     step back to the earliest local peak within `within_db` of it, up to `lookback_m` of extra path.
     """
     P = cfg.pri_samples
-    frames = y[skip_pulses * P:]
-    n = len(frames) // P
-    if n < 1:
-        raise ValueError("recording too short for the requested warm-up")
-    folded = np.abs(frames[: n * P]).reshape(n, P).mean(axis=0)
+    folded = fold_pulses(cfg, y, skip_pulses)
     k_max = int(np.argmax(folded))
     thresh = folded[k_max] * 10 ** (-within_db / 20)
     k = k_max
@@ -168,5 +175,6 @@ def range_doppler(
         profiles=profiles,
         direct_path_bin=k_dp,
         direct_path_db=dp_db,
+        arrivals=fold_pulses(cfg, y, skip_pulses),
         measured_direct_path_bin=k_meas,
     )

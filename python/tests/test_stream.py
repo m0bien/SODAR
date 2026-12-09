@@ -142,3 +142,55 @@ def test_watchdog_threshold_separates_heard_and_silenced_mic():
     silenced = range_doppler(cfg, simulate_rx(cfg, [], n, direct_path_gain=0.0, rng=np.random.default_rng(0)),
                              skip_pulses=4)
     assert heard.direct_path_db > WEAK_DIRECT_PATH_DB > silenced.direct_path_db
+
+
+def arrivals(cfg, *peaks):
+    """Arrival strengths over one PRI: (bin, level) peaks on a low floor."""
+    a = np.full(cfg.pri_samples, 0.01)
+    for k, level in peaks:
+        for o, s in ((-1, 0.5), (0, 1.0), (1, 0.5)):
+            a[(k + o) % cfg.pri_samples] = level * s
+    return a
+
+
+def test_range_zero_stays_on_one_of_two_similar_arrivals():
+    cfg = SodarConfig()
+    proc = LiveProcessor(cfg)
+    rng = np.random.default_rng(0)
+    for i in range(400):
+        k = (620 + i // 8) % cfg.pri_samples                     # slow drift, wrapping round the PRI
+        lv = rng.uniform(0.6, 1.0)                               # the first arrival fades in and out
+        a = arrivals(cfg, (k, lv), (k + 65, 1.0))
+        proc._update_lock(k if lv > 0.71 else (k + 65) % cfg.pri_samples, a)
+        if i > 30:
+            assert proc.locked_bin == k, i
+    assert proc.relocks == 0
+
+
+def test_range_zero_moves_when_its_arrival_disappears():
+    cfg = SodarConfig()
+    proc = LiveProcessor(cfg, relock_after=10)
+    for _ in range(40):
+        proc._update_lock(100, arrivals(cfg, (100, 1.0)))
+    for _ in range(9):
+        proc._update_lock(160, arrivals(cfg, (160, 1.0)))
+    assert proc.locked_bin == 100                                # a short upset is ignored
+    proc._update_lock(160, arrivals(cfg, (160, 1.0)))
+    assert proc.locked_bin == 160 and proc.relocks == 1
+
+
+def test_weak_echo_moving_the_same_way_is_ignored():
+    from dataclasses import replace
+
+    from sodar import detect, range_doppler
+
+    cfg = SodarConfig()
+    # strength chosen against 1/R^4 spreading: the second echo is about 17 dB weaker
+    weak = Target(1.6, 0.2, 0.36)
+    seen = lambda c, v: any(abs(d.range_m - 1.6) < 0.2 and abs(d.velocity_mps - v) < 0.06 for d in detect(c, rd))
+    rd = range_doppler(cfg, simulate_rx(cfg, [Target(1.0, 0.2, 1.0), weak], 60), skip_pulses=8)
+    assert not seen(cfg, 0.2)
+    assert seen(replace(cfg, weak_echo_db=60.0), 0.2)
+    # moving the other way, it is a separate object and stays
+    rd = range_doppler(cfg, simulate_rx(cfg, [Target(1.0, 0.2, 1.0), replace(weak, velocity_mps=-0.2)], 60), skip_pulses=8)
+    assert seen(cfg, -0.2)
