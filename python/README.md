@@ -18,7 +18,7 @@ python -m venv --system-site-packages .venv
 .venv\Scripts\python -m sodar info                 # settings and what they give (resolution, max range, max speed)
 .venv\Scripts\python -m sodar simulate --show      # simulated scene, no hardware
 .venv\Scripts\python -m sodar devices              # list audio devices
-.venv\Scripts\python -m sodar live -v              # live radar with tracking, about 25-30 fps; close the window to stop
+.venv\Scripts\python -m sodar live -v              # live radar with tracking; press Stop (or close the window) to end
 .venv\Scripts\python -m sodar live -vv             # same, and print every raw detection
 .venv\Scripts\python -m sodar live --no-tracking   # circle every raw detection instead of confirmed targets
 .venv\Scripts\python -m sodar live --blocking       # older mode: one CPI at a time, about 1 fps

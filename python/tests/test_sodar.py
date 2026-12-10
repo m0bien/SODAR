@@ -169,3 +169,22 @@ def test_range_zero_is_earliest_strong_arrival_not_loudest():
     expected = round(700 + cfg.direct_path_m / cfg.c * cfg.fs) % cfg.pri_samples
     assert abs(rd.direct_path_bin - expected) <= 1
     assert match(detect(cfg, rd), cfg, t)
+
+
+@pytest.mark.filterwarnings("ignore:FigureCanvasAgg is non-interactive")
+def test_stop_button_ends_the_run_and_is_left_out_of_saved_pictures(tmp_path):
+    import matplotlib
+    matplotlib.use("Agg")
+    from sodar.plotting import SodarView
+
+    cfg = SodarConfig()
+    rd = range_doppler(cfg, simulate_rx(cfg, [Target(1.0, 0.2)], 40), skip_pulses=4)
+    view = SodarView(cfg)
+    view.show_window()
+    view.update(rd, [])
+    assert view.pause()
+    view.stop_button._observers.process("clicked", None)       # what a click does
+    assert view.stop and not view.pause()
+    view.save(tmp_path / "a.png")
+    assert not view.stop_button.ax.get_visible()
+    view.plt.close(view.fig)

@@ -67,6 +67,11 @@ class SodarView:
             self._bg = self.fig.canvas.copy_from_bbox(self.fig.bbox)
             self.fig.canvas.mpl_connect("resize_event", self._on_resize)
 
+    def _on_stop(self, _event=None) -> None:
+        self.stop = True
+        self.stop_button.label.set_text("Stopped")
+        self.fig.canvas.draw_idle()
+
     def _on_resize(self, _event) -> None:
         self._bg = None
 
@@ -133,6 +138,8 @@ class SodarView:
         from pathlib import Path
 
         Path(path).parent.mkdir(parents=True, exist_ok=True)
+        if getattr(self, "stop_button", None) is not None:
+            self.stop_button.ax.set_visible(False)       # a button in a saved picture would be confusing
         for a in [*self._artists(), self.line]:
             if a is not None:
                 a.set_animated(False)
@@ -146,5 +153,14 @@ class SodarView:
         return not self.stop and self.plt.fignum_exists(self.fig.number)
 
     def show_window(self) -> None:
+        """Open the window, with a Stop button that ends the run like Ctrl+C (recordings are closed properly)."""
+        from matplotlib.widgets import Button
+
+        self.fig.get_layout_engine().set(rect=(0, 0, 1, 0.95))     # a strip at the top for the button
+        ax = self.fig.add_axes((0.88, 0.955, 0.11, 0.037))
+        # same colour on hover: a hover redraw would otherwise flash the blitted picture
+        self.stop_button = Button(ax, "Stop", color="#f2d0cc", hovercolor="#f2d0cc")
+        self.stop_button.label.set_fontweight("bold")
+        self.stop_button.on_clicked(self._on_stop)
         self.plt.show(block=False)
         self.plt.pause(0.05)
