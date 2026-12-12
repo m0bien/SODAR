@@ -22,11 +22,14 @@ from .waveforms import frames_to_transmit
 WEAK_DIRECT_PATH_DB = 8.0   # below this the direct path is not reliably found (normally 14-19 dB)
 
 
-def _config(args) -> SodarConfig:
+def config_from_args(args) -> SodarConfig:
     changes = {k: getattr(args, k) for k in ("waveform", "f_start", "f_stop", "pulse_s", "pri_samples",
                                               "n_pulses", "temperature_c", "direct_path_m", "amplitude")
                if getattr(args, k, None) is not None}
     return SodarConfig(**changes).validate()
+
+
+_config = config_from_args
 
 
 def _device(text):
@@ -116,11 +119,14 @@ def lost_signal_message(db: float, speaker: str, exclusive: bool) -> str:
     return msg + "Check that the speaker volume is up and neither the speaker nor the mic is muted."
 
 
-def _live_stream(args, cfg, view) -> None:
+def run_live(args, cfg, view, proc=None, transmit=None, on_frame=None, meta=None,
+             replay_cmd: str = "python -m sodar replay") -> None:
+    """The streaming live loop. Add-ons pass their own processor (push/latest), transmit PRI (see AudioStreamer),
+    on_frame(t, frame, tracks) called every frame, and meta stored with a recording."""
     from .stream import AudioStreamer, LiveProcessor
     from .tracking import Tracker
 
-    proc = LiveProcessor(cfg)
+    proc = LiveProcessor(cfg) if proc is None else proc
     tracker = Tracker(cpi_s=cfg.cpi_s)
     n, fps, t_last = 0, 0.0, time.perf_counter()
     weak_since, next_warning = None, 0.0
@@ -132,7 +138,9 @@ def _live_stream(args, cfg, view) -> None:
             rec_ctx = Recorder(args.record or default_path(), cfg, note=args.note, keep_speech=args.keep_speech)
         except FileExistsError as e:
             raise SystemExit(f"error: {e}")
-    with rec_ctx as rec, AudioStreamer(cfg, proc, device=_device(args.device), api=args.api, recorder=rec) as audio:
+        rec_ctx.meta.update(meta or {})
+    with rec_ctx as rec, AudioStreamer(cfg, proc, device=_device(args.device), api=args.api, recorder=rec,
+                                       transmit=transmit) as audio:
         print(f"audio: {audio.description}")
         if audio.warning:
             print(f"WARNING: {audio.warning}")
@@ -152,19 +160,22 @@ def _live_stream(args, cfg, view) -> None:
             rd, dets = frame.rd, frame.detections
             t = frame.end_sample / cfg.fs
             tracks = tracker.update(t, dets)
+            if on_frame is not None:
+                on_frame(t, frame, tracks)
+            dp_db = frame.direct_path_db
             # watchdog: without a clear direct path there is no range zero and the map is meaningless
-            weak_since = (weak_since if weak_since is not None else t) if rd.direct_path_db < WEAK_DIRECT_PATH_DB else None
+            weak_since = (weak_since if weak_since is not None else t) if dp_db < WEAK_DIRECT_PATH_DB else None
             lost = weak_since is not None and t - weak_since > 1.0
             if lost and t >= next_warning:
-                print(f"[{t:7.2f} s] WARNING: {lost_signal_message(rd.direct_path_db, audio.speaker, audio.exclusive)}")
+                print(f"[{t:7.2f} s] WARNING: {lost_signal_message(dp_db, audio.speaker, audio.exclusive)}")
                 next_warning = t + 30.0
-            title = (f"{len(tracks)} target(s)   {fps:4.1f} fps   direct path {rd.direct_path_db:.0f} dB   "
+            title = (f"{len(tracks)} target(s)   {fps:4.1f} fps   direct path {dp_db:.0f} dB   "
                      f"dropouts {audio.dropouts}")
             if rec is not None:
                 title += f"   REC {rec.seconds:.0f} s" if rec.error is None else "   RECORDING FAILED"
                 rec.meta["dropouts"] = audio.dropouts
             if lost:
-                title = f"NO DIRECT PATH: mic not hearing the speaker   ({rd.direct_path_db:.0f} dB)"
+                title = f"NO DIRECT PATH: mic not hearing the speaker   ({dp_db:.0f} dB)"
             view.update(rd, dets, title, tracks=None if args.no_tracking else tracks)
             if args.verbose:
                 for e in tracker.events:
@@ -175,23 +186,29 @@ def _live_stream(args, cfg, view) -> None:
             n += 1
             if not view.pause():
                 break
-    print(f"{n} frames, about {fps:.1f} fps, {audio.dropouts} audio dropouts, {proc.relocks} range-zero relocks, "
+    print(f"{n} frames, about {fps:.1f} fps, {audio.dropouts} audio dropouts, {getattr(proc, 'relocks', 0)} range-zero relocks, "
           f"{tracker._next_id - 1} tracks started")
     if rec is not None:
         if rec.error is not None:
             print(f"WARNING: recording stopped after {rec.seconds:.1f} s: {rec.error}")
         elif rec.frames:
-            print(f"recorded {rec.seconds:.1f} s. Replay it with:\n  python -m sodar replay \"{rec.path}\"")
+            print(f"recorded {rec.seconds:.1f} s. Replay it with:\n  {replay_cmd} \"{rec.path}\"")
+
+
+_live_stream = run_live
 
 
 @contextlib.contextmanager
-def _ctrl_c_stops(view):
+def ctrl_c_stops(view):
     """Ctrl+C ends the loop between frames. A KeyboardInterrupt inside a Tk redraw surfaces as a TclError."""
     old = signal.signal(signal.SIGINT, lambda *_: setattr(view, "stop", True))
     try:
         yield
     finally:
         signal.signal(signal.SIGINT, old)
+
+
+_ctrl_c_stops = ctrl_c_stops
 
 
 def cmd_live(args) -> None:
@@ -229,6 +246,9 @@ def _replay_recording(args) -> None:
         mic = x[:, meta["channel"] if args.channel is None else args.channel]
     except (OSError, ValueError, IndexError) as e:
         raise SystemExit(f"error: {e}")
+    if meta.get("addon"):
+        raise SystemExit(f"error: {args.file} was recorded with the {meta['addon']} add-on; replay it with:\n"
+                         f"  python -m {meta['addon']} replay \"{args.file}\"")
     print(f"{args.file}: {len(x) / cfg.fs:.1f} s, {x.shape[1]} channel(s), recorded {meta['started']}"
           + (f", \"{meta['note']}\"" if meta.get("note") else ""))
     if args.set:
@@ -312,22 +332,42 @@ def cmd_replay(args) -> None:
             view.plt.show()
 
 
+def add_radar_options(sp) -> None:
+    g = sp.add_argument_group("radar settings (defaults: python -m sodar info)")
+    g.add_argument("--waveform", choices=WAVEFORMS)
+    g.add_argument("--f-start", dest="f_start", type=float, help="Hz")
+    g.add_argument("--f-stop", dest="f_stop", type=float, help="Hz")
+    g.add_argument("--pulse", dest="pulse_s", type=float, help="pulse length in seconds")
+    g.add_argument("--pri", dest="pri_samples", type=int, help="PRI in samples")
+    g.add_argument("--pulses", dest="n_pulses", type=int, help="pulses per CPI")
+    g.add_argument("--temperature", dest="temperature_c", type=float, help="deg C")
+    g.add_argument("--mic-distance", dest="direct_path_m", type=float, help="speaker-to-mic distance (m)")
+    g.add_argument("--amplitude", type=float, help="playback level, 0-1")
+    sp.add_argument("--warmup", type=int, default=16, help="PRIs played before each CPI (covers device latency)")
+
+
+def add_live_options(sp) -> None:
+    """Options of the streaming live loop (run_live)."""
+    sp.add_argument("--device", help="input,output device (index or name); default: the API's default devices")
+    sp.add_argument("--api", choices=("wasapi", "mme"), default="wasapi",
+                    help="audio path: wasapi = exclusive mode, bypasses Windows voice processing (default); mme = shared")
+    sp.add_argument("--frames", type=int, default=0, help="stop after this many display frames (0 = until closed)")
+    sp.add_argument("--save", help="save the last plot to this PNG")
+    sp.add_argument("--record", nargs="?", const="", metavar="FILE",
+                    help="save the session for replay; without FILE: recordings/sodar_DATE_TIME.wav in the project")
+    sp.add_argument("--note", default="", help="text stored with the recording")
+    sp.add_argument("--keep-speech", action="store_true",
+                    help="record the full sound; normally everything well below the chirps (speech) is filtered out")
+    sp.add_argument("-v", "--verbose", action="count", default=0,
+                    help="print track events (confirmed/lost); -vv also prints every detection")
+    sp.add_argument("--no-tracking", action="store_true", help="circle every detection instead of confirmed tracks")
+
+
 def main(argv=None) -> None:
     p = argparse.ArgumentParser(prog="sodar", description="Sound radar with a PC speaker and microphone.")
     sub = p.add_subparsers(dest="cmd", required=True)
 
-    def radar_opts(sp):
-        g = sp.add_argument_group("radar settings (defaults: python -m sodar info)")
-        g.add_argument("--waveform", choices=WAVEFORMS)
-        g.add_argument("--f-start", dest="f_start", type=float, help="Hz")
-        g.add_argument("--f-stop", dest="f_stop", type=float, help="Hz")
-        g.add_argument("--pulse", dest="pulse_s", type=float, help="pulse length in seconds")
-        g.add_argument("--pri", dest="pri_samples", type=int, help="PRI in samples")
-        g.add_argument("--pulses", dest="n_pulses", type=int, help="pulses per CPI")
-        g.add_argument("--temperature", dest="temperature_c", type=float, help="deg C")
-        g.add_argument("--mic-distance", dest="direct_path_m", type=float, help="speaker-to-mic distance (m)")
-        g.add_argument("--amplitude", type=float, help="playback level, 0-1")
-        sp.add_argument("--warmup", type=int, default=16, help="PRIs played before each CPI (covers device latency)")
+    radar_opts = add_radar_options
 
     sp = sub.add_parser("info", help="show the radar settings and what they give")
     radar_opts(sp); sp.set_defaults(fn=cmd_info)
@@ -348,20 +388,8 @@ def main(argv=None) -> None:
 
     sp = sub.add_parser("live", help="run with the speaker and microphone")
     radar_opts(sp)
-    sp.add_argument("--device", help="input,output device (index or name); default: the API's default devices")
-    sp.add_argument("--api", choices=("wasapi", "mme"), default="wasapi",
-                    help="audio path: wasapi = exclusive mode, bypasses Windows voice processing (default); mme = shared")
-    sp.add_argument("--frames", type=int, default=0, help="stop after this many display frames (0 = until closed)")
+    add_live_options(sp)
     sp.add_argument("--blocking", action="store_true", help="old mode: play and process one CPI at a time")
-    sp.add_argument("--save", help="save the last plot to this PNG")
-    sp.add_argument("--record", nargs="?", const="", metavar="FILE",
-                    help="save the session for replay; without FILE: recordings/sodar_DATE_TIME.wav in the project")
-    sp.add_argument("--note", default="", help="text stored with the recording")
-    sp.add_argument("--keep-speech", action="store_true",
-                    help="record the full sound; normally everything well below the chirps (speech) is filtered out")
-    sp.add_argument("-v", "--verbose", action="count", default=0,
-                    help="print track events (confirmed/lost); -vv also prints every detection")
-    sp.add_argument("--no-tracking", action="store_true", help="circle every detection instead of confirmed tracks")
     sp.set_defaults(fn=cmd_live)
 
     sp = sub.add_parser("capture", help="record one CPI to a .npz file for later replay")

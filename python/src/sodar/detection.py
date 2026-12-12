@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import numpy as np
 from scipy.ndimage import maximum_filter
@@ -18,6 +18,7 @@ class Detection:
     velocity_mps: float
     snr_db: float      # cell power over the CFAR noise estimate
     power_db: float = 0.0   # cell power over the median of the whole map
+    extra: dict = field(default_factory=dict, compare=False, hash=False)   # for add-ons (e.g. sodar_angle)
 
 
 def ca_cfar_2d(power: np.ndarray, guard: tuple[int, int], train: tuple[int, int], pfa: float) -> tuple[np.ndarray, np.ndarray]:

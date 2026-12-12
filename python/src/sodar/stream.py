@@ -13,7 +13,7 @@ that shared counter, so the direct path stays in the same range bin from one upd
 from __future__ import annotations
 
 import threading
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import numpy as np
 
@@ -63,6 +63,11 @@ class Frame:
     detections: list[Detection]
     end_sample: int          # stream position of the window end
     relocked: bool           # range zero was re-calibrated on this frame
+    extra: dict = field(default_factory=dict)    # for add-ons; "direct_path_db" overrides the watchdog's value
+
+    @property
+    def direct_path_db(self) -> float:
+        return self.extra.get("direct_path_db", self.rd.direct_path_db)
 
 
 class LiveProcessor:
@@ -154,9 +159,11 @@ class AudioStreamer:
     or "mme". If WASAPI cannot be opened it falls back to MME and sets `warning`.
     """
 
-    def __init__(self, cfg: SodarConfig, processor: LiveProcessor, device=None, channel: int = 0,
+    def __init__(self, cfg: SodarConfig, processor, device=None, channel: int = 0,
                  blocksize: int = 0, latency: str | float = "low", api: str = "wasapi",
-                 recorder=None):
+                 recorder=None, transmit: np.ndarray | None = None):
+        """processor: anything with push(mic samples), e.g. LiveProcessor. transmit: one PRI to play over and
+        over, shape (pri_samples,) for the first output channel or (pri_samples, channels); default the pulse."""
         self.cfg = cfg
         self.proc = processor
         self.recorder = recorder        # recording.Recorder, or None
@@ -169,7 +176,10 @@ class AudioStreamer:
         self.channel = channel
         self.blocksize = blocksize
         self.latency = latency
-        self.frame = pulse_train(cfg, 1).astype(np.float32)
+        tx = pulse_train(cfg, 1) if transmit is None else np.asarray(transmit)
+        self.frame = (tx if tx.ndim == 2 else tx[:, None]).astype(np.float32)
+        if len(self.frame) != cfg.pri_samples:
+            raise ValueError("transmit must be one PRI long")
         self.phase = 0
         self.dropouts = 0
         self.stream = None
@@ -178,9 +188,10 @@ class AudioStreamer:
         if status:
             self.dropouts += 1
         P = self.cfg.pri_samples
-        outdata[:, 0] = self.frame[(self.phase + np.arange(frames)) % P]
-        if outdata.shape[1] > 1:
-            outdata[:, 1:] = 0
+        n = self.frame.shape[1]
+        outdata[:, :n] = self.frame[(self.phase + np.arange(frames)) % P]
+        if outdata.shape[1] > n:
+            outdata[:, n:] = 0
         self.phase = (self.phase + frames) % P
         if self.recorder is not None:
             self.recorder.push(indata)
@@ -210,6 +221,10 @@ class AudioStreamer:
             self.warning = (f"WASAPI exclusive failed ({e}); using MME. Windows voice processing may cancel the "
                             "chirps: turn off 'Audio enhancements' for the microphone in Sound settings.")
             self.stream = open_("mme")
+        if self.stream.channels[1] < self.frame.shape[1]:
+            self.stream.close()
+            raise SystemExit(f"the speaker device has {self.stream.channels[1]} output channel(s); "
+                             f"{self.frame.shape[1]} needed")
         self.stream.start()
         return self
 

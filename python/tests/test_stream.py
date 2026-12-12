@@ -194,3 +194,17 @@ def test_weak_echo_moving_the_same_way_is_ignored():
     # moving the other way, it is a separate object and stays
     rd = range_doppler(cfg, simulate_rx(cfg, [Target(1.0, 0.2, 1.0), replace(weak, velocity_mps=-0.2)], 60), skip_pulses=8)
     assert seen(cfg, -0.2)
+
+
+def test_streamer_plays_a_given_transmit_frame_on_several_channels():
+    from sodar.stream import AudioStreamer, Frame, LiveProcessor
+
+    cfg = SodarConfig()
+    tx = np.zeros((cfg.pri_samples, 2))
+    tx[:5, 1] = 0.5
+    s = AudioStreamer(cfg, LiveProcessor(cfg), transmit=tx)
+    out = np.ones((cfg.pri_samples, 3), np.float32)
+    s._callback(np.zeros((cfg.pri_samples, 1), np.float32), out, cfg.pri_samples, None, None)
+    assert np.all(out[:, 0] == 0) and np.all(out[:5, 1] == 0.5) and np.all(out[:, 2] == 0)
+    with pytest.raises(ValueError):
+        AudioStreamer(cfg, LiveProcessor(cfg), transmit=np.zeros(10))

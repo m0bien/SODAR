@@ -156,9 +156,9 @@ def apply_settings(cfg: SodarConfig, tcfg: TrackerConfig, settings: list[str]) -
     return cfg.validate(), tcfg
 
 
-def replay_frames(cfg: SodarConfig, mic: np.ndarray) -> Iterator[Frame]:
-    """Run one microphone channel through the live processing, a fixed step at a time."""
-    proc = LiveProcessor(cfg)
+def replay_frames(cfg: SodarConfig, mic: np.ndarray, proc=None) -> Iterator[Frame]:
+    """Run one microphone channel through the live processing (default LiveProcessor), a fixed step at a time."""
+    proc = LiveProcessor(cfg) if proc is None else proc
     step = STEP_PULSES * cfg.pri_samples
     for i in range(0, len(mic), step):
         proc.push(mic[i: i + step])

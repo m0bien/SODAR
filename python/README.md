@@ -98,6 +98,37 @@ give the same result. `--set` changes detection and tracker settings. The wavefo
 be intelligible. `--keep-speech` turns this off, and chirps starting at a low frequency weaken it. `recordings/` and
 `*.wav` are kept out of Git.
 
+## Add-on: position across the room (`sodar_angle`, experimental)
+
+A separate package next to `sodar`. The base radar does not import it and works the same without it.
+
+With two speakers and one mic, each speaker gives its own range to a target (speaker -> target -> mic). A
+target off to one side is nearer one speaker, so the two ranges differ, and together with the geometry they
+give the target's position. The left speaker plays 8-12 kHz and the right 12-16 kHz at the same time; the
+mic separates them by frequency.
+
+```
+python -m sodar_angle info
+python -m sodar_angle live --spacing 0.52 --mic-offset 0.08 --amplitude 0.2 --device "Logitech WASAPI,Realtek WASAPI"
+python -m sodar_angle live ... --record          # replay with: python -m sodar_angle replay FILE
+```
+
+`--spacing` is the distance between the speakers and `--mic-offset` how far the mic sits behind the middle of
+the line between them (measure once with a tape). A second window shows the room from above.
+
+Costs: range resolution 4.3 cm per speaker (half the band each); pairing fails above about 0.46 m/s.
+Status: forward distance is good, but across position was about 2.7 times too large in the first walks
+(50 cm sideways read as about 1.3 m). Not calibrated yet; a test at taped positions is the next step.
+
+It uses three extension points of the base radar, which other add-ons can use too:
+
+- `stream.AudioStreamer(transmit=...)`: play any PRI, on one or more output channels;
+- `cli.run_live(args, cfg, view, proc=..., transmit=..., on_frame=..., meta=...)`: the live loop with any
+  processor that has `push()` and `latest()`, a callback per frame, and extra data stored with a recording;
+- `extra` dicts on `Detection` and `stream.Frame` (`Frame.extra["direct_path_db"]` feeds the watchdog).
+
+A recording whose JSON names an `addon` is refused by `python -m sodar replay` with a hint to use the add-on.
+
 ## How it works
 
 Range zero: several copies of the chirp can reach the mic almost equally strong. In live mode the first 30 frames
